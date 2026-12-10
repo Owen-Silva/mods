@@ -185,7 +185,7 @@ type Measure = { reading: Reading; readRun: number | undefined }
  * The context reading off the end of a subagent's transcript, and (when `wantRun`) the finished
  * single-read steps before this call, from the same first tail read; undefined when it cannot be read.
  */
-async function measure($: EngineInterface, file: string, wantRun: boolean): Promise<Measure> {
+async function measure($: EngineInterface, file: string, wantRun: boolean, current?: string): Promise<Measure> {
   const st = await $.fs.stat(file)
   if (st.kind !== 'file' || st.size === 0) return { reading: undefined, readRun: undefined }
   let run: number | undefined
@@ -194,7 +194,7 @@ async function measure($: EngineInterface, file: string, wantRun: boolean): Prom
     const text = await $.fs.read(file, { offset: st.size - n, length: n })
     if (wantRun && run === undefined) {
       try {
-        run = readRun(text, n < st.size)
+        run = readRun(text, n < st.size, undefined, current)
       } catch {
         run = undefined
       }
@@ -235,7 +235,7 @@ async function nudgesFor($: EngineInterface, agentId: string, tool: string, inpu
     const file = agentTranscript(transcriptPath, agentId)
     const isRead = isReadCall(tool, input)
     const [measured, prior] = await Promise.all([
-      file === undefined ? undefined : measure($, file, isRead).catch(() => undefined),
+      file === undefined ? undefined : measure($, file, isRead, typeof input.tool_use_id === 'string' ? input.tool_use_id : undefined).catch(() => undefined),
       $.state.get(NUDGES).then(s => s.value?.[agentId]),
     ])
     const reading = measured?.reading

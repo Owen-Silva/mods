@@ -200,14 +200,25 @@ export function isReadCall(tool: string, input: Record<string, unknown>): boolea
 /**
  * Finished single-read steps in a row at the end of a transcript tail: assistant messages (one per
  * message.id; the transcript writes a line per content block) whose every tool call has its result,
- * each with exactly one call, a read. A trailing message still waiting on a result (the current step)
- * is skipped. `isCut`: the tail starts mid-file, so its oldest message may be partial and never counts.
+ * each with exactly one call, a read. `current` (the call being made, by tool_use id): it and anything
+ * after it are dropped, and every message before it counts as finished even when its result is not on
+ * disk yet (live, the transcript can lag a step behind the hook). Without it, a trailing message still
+ * waiting on a result is taken as the current step and skipped. `isCut`: the tail starts mid-file, so
+ * its first line is partial and skipped, and an assistant message on the first whole line may have
+ * lost earlier blocks, so it never counts. (A cut inside some other line drops nothing more: live
+ * transcripts carry big request lines, and dropping the oldest message there cost a whole step.)
  */
-export function readRun(text: string, isCut: boolean, cap = 16): number {
+export function readRun(text: string, isCut: boolean, cap = 16, current?: string): number {
   type Msg = { calls: { id: string; tool: string; input: Record<string, unknown> }[] }
   const msgs = new Map<string, Msg>()
   const done = new Set<string>()
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n')
+  if (isCut) lines.shift() // the partial first line
+  let firstLine = isCut // the first whole line of a cut tail: an assistant one may have lost earlier blocks
+  let suspect: string | undefined
+  for (const line of lines) {
+    const wasFirst = firstLine
+    if (line.trim() !== '') firstLine = false
     if (line.includes('"type":"user"')) {
       if (!line.includes('"tool_result"')) continue
       for (const m of line.matchAll(/"tool_use_id":"([^"\\]+)"/g)) done.add(m[1] as string)
@@ -221,6 +232,7 @@ export function readRun(text: string, isCut: boolean, cap = 16): number {
       continue
     }
     if (j?.type !== 'assistant' || typeof j.message?.id !== 'string') continue
+    if (wasFirst) suspect = j.message.id
     let msg = msgs.get(j.message.id)
     if (msg === undefined) msgs.set(j.message.id, (msg = { calls: [] }))
     const content = Array.isArray(j.message.content) ? j.message.content : []
@@ -228,10 +240,16 @@ export function readRun(text: string, isCut: boolean, cap = 16): number {
       if (b?.type === 'tool_use' && typeof b.id === 'string') msg.calls.push({ id: b.id, tool: String(b.name ?? ''), input: b.input ?? {} })
     }
   }
-  const list = [...msgs.values()]
-  if (isCut) list.shift()
+  if (suspect !== undefined) msgs.delete(suspect)
+  let list = [...msgs.values()]
   let i = list.length - 1
-  while (i >= 0 && list[i]!.calls.some(c => !done.has(c.id))) i--
+  if (current !== undefined && current !== '') {
+    const at = list.findIndex(m => m.calls.some(c => c.id === current))
+    if (at >= 0) list = list.slice(0, at)
+    i = list.length - 1
+  } else {
+    while (i >= 0 && list[i]!.calls.some(c => !done.has(c.id))) i--
+  }
   let run = 0
   for (; i >= 0 && run < cap; i--) {
     const calls = list[i]!.calls

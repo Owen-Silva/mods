@@ -170,8 +170,21 @@ describe('readRun', () => {
     expect(readRun([...reads(4), ...msg([read(), read()], false)].join('\n'), false)).toBe(4)
   })
 
+  test('with the current call id: it and later lines drop, and earlier steps count even before their results land', () => {
+    const lagging = [...reads(3), ...msg([read('last.ts')], false)]
+    expect(readRun(lagging.join('\n'), false)).toBe(3)
+    expect(readRun(lagging.join('\n'), false, 16, 'toolu_not_on_disk_yet')).toBe(4)
+    const now = msg([read('now.ts')], false)
+    const cur = (JSON.parse(now[0]!).message.content[0] as { id: string }).id
+    expect(readRun([...reads(4), ...now].join('\n'), false, 16, cur)).toBe(4)
+    expect(readRun([...reads(2), ...msg([bash('npm test')], false), ...now].join('\n'), false, 16, cur)).toBe(0)
+  })
+
   test('a cut tail never counts its oldest message; junk lines are skipped', () => {
     expect(readRun(reads(4).join('\n'), true)).toBe(3)
+    // cut inside a big non-assistant line: nothing more is lost
+    expect(readRun(['ob":"x"}', '{"type":"api-request-blob","b":"big"}', ...reads(4)].join('\n'), true)).toBe(4)
+    expect(readRun(['ob":"x"}', ...reads(4)].join('\n'), true)).toBe(3)
     expect(readRun(['{"type":"assistant","message":{"id":"msg_cut', ...reads(2), '{"type":"user"'].join('\n'), false)).toBe(2)
     expect(readRun('', false)).toBe(0)
   })
@@ -322,6 +335,13 @@ describe('tool.call nudges', () => {
     world(on, { text: [userLine('[lane:t] look'), turn(0, 0, 20_000), ...reads(BATCH_K)].join('\n'), type: 'opus-high' })
     expect((await glob($, AGENT)).context ?? []).toEqual([batchText(BATCH_K)])
     expect((await glob($, AGENT)).context ?? []).toEqual([])
+  })
+
+  test('with the call id, a step whose result has not landed yet still counts (live transcript lag)', async ($, on) => {
+    const lagging = [...reads(BATCH_K - 1), ...msg([read('late.ts')], false)]
+    world(on, { text: [userLine('[lane:t] look'), turn(0, 0, 20_000), ...lagging].join('\n'), type: 'opus-high' })
+    const r = await $.tool.call({ tool: 'Glob', pattern: '*.md', agentId: AGENT, tool_use_id: 'toolu_current' } as never)
+    expect(r.context ?? []).toEqual([batchText(BATCH_K)])
   })
 
   test('a sonnet-high subagent gets the batching note after BATCH_K single reads, on a read, once', async ($, on) => {
