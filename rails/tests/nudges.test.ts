@@ -7,14 +7,20 @@ import type { On } from 'claude-code'
 
 import {
   agentTranscript,
+  BATCH_EVERY,
+  BATCH_K,
+  BATCH_MAX,
+  batchText,
   briefOf,
   CEILING_TEXT,
   freshAgent,
   handoffText,
   isBuildAgent,
+  isReadCall,
   isWriteCall,
   MAX_AGENTS,
   putAgent,
+  readRun,
   readTail,
   step,
   writeText,
@@ -25,6 +31,22 @@ const turn = (input: number, write = 0, read = 0, output = 0): string =>
   JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: output } } })
 const boundary = JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { preTokens: 130_000 } })
 const userLine = (text: string): string => JSON.stringify({ type: 'user', message: { role: 'user', content: text } })
+
+/** One assistant message (a line per tool_use block, as the transcript writes it) and, when answered, its results. */
+let seq = 0
+type Call = { tool: string; input: Record<string, unknown> }
+function msg(calls: Call[], answered = true): string[] {
+  const id = `msg_${++seq}`
+  const lines = calls.map((c, i) =>
+    JSON.stringify({ type: 'assistant', message: { id, role: 'assistant', content: [{ type: 'tool_use', id: `toolu_${seq}_${i}`, name: c.tool, input: c.input }] } }),
+  )
+  const results = answered ? calls.map((_, i) => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ tool_use_id: `toolu_${seq}_${i}`, type: 'tool_result', content: 'ok' }] } })) : []
+  return [...lines, ...results]
+}
+const textMsg = (): string => JSON.stringify({ type: 'assistant', message: { id: `msg_${++seq}`, role: 'assistant', content: [{ type: 'text', text: 'done' }] } })
+const read = (file = 'a.ts'): Call => ({ tool: 'Read', input: { file_path: file } })
+const bash = (command: string): Call => ({ tool: 'Bash', input: { command } })
+const reads = (n: number): string[] => Array.from({ length: n }, (_, i) => msg([read(`f${i}.ts`)])).flat()
 
 describe('readTail', () => {
   test('the latest turn: input + cache write + cache read + output', () => {
@@ -83,6 +105,78 @@ function drive(n: number, o: { reading?: (i: number) => Reading; build?: boolean
   return { out, a }
 }
 
+describe('read-only calls', () => {
+  test('Read, Grep, Glob and plain shell reads are reads', () => {
+    for (const t of ['Read', 'Grep', 'Glob']) expect(isReadCall(t, {})).toBe(true)
+    for (const cmd of [
+      'cat a.ts',
+      'sed -n 1,20p hooks/x.ts',
+      'grep -n foo x.ts | head -5',
+      'git -C /c/repo log --oneline -3 && git status --short',
+      'git --no-pager diff --stat; git show HEAD:a.ts',
+      'ls -la 2>/dev/null',
+      'find . -name "*.ts" 2>&1 | wc -l',
+      'cd /c/repo && rg -n "a > b" src',
+      'tail -n 50 log.txt',
+    ]) {
+      expect([cmd, isReadCall('Bash', { command: cmd })]).toEqual([cmd, true])
+    }
+    expect(isReadCall('PowerShell', { command: 'Get-Content x.ts | Select-Object -First 5' })).toBe(true)
+    expect(isReadCall('PowerShell', { command: 'Get-ChildItem C:\\x 2>$null' })).toBe(true)
+  })
+
+  test('writes, redirects, chained writes, substitutions and anything else are not', () => {
+    for (const t of ['Edit', 'Write', 'NotebookEdit', 'Agent', 'WebFetch']) expect(isReadCall(t, {})).toBe(false)
+    for (const cmd of [
+      'cat a > b',
+      'grep foo x >> out.txt',
+      'ls &> list.txt',
+      'sed -i s/a/b/ x',
+      'sed s/a/b/ x',
+      'find . -name "*.tmp" -delete',
+      'find . -exec rm {} \\;',
+      'ls && rm x',
+      'cat a | tee b',
+      'git commit -m x',
+      'git diff --output=x.patch',
+      'echo $(rm x)',
+      'cat `ls`',
+      'sort -o out in',
+      'npm test',
+      'node agent-context.js',
+      '',
+    ]) {
+      expect([cmd, isReadCall('Bash', { command: cmd })]).toEqual([cmd, false])
+    }
+    expect(isReadCall('PowerShell', { command: 'Get-Content a | Set-Content b' })).toBe(false)
+    expect(isReadCall('Bash', {})).toBe(false)
+  })
+})
+
+describe('readRun', () => {
+  test('counts finished single-read steps back from the end', () => {
+    expect(readRun(reads(4).join('\n'), false)).toBe(4)
+    expect(readRun([...msg([{ tool: 'Edit', input: {} }]), ...reads(2)].join('\n'), false)).toBe(2)
+    expect(readRun([...reads(3), ...msg([bash('npm test')])].join('\n'), false)).toBe(0)
+  })
+
+  test('a step with two calls, or a text-only reply, ends the run', () => {
+    expect(readRun([...reads(3), ...msg([read(), read()]), ...reads(1)].join('\n'), false)).toBe(1)
+    expect(readRun([...reads(3), textMsg(), ...reads(2)].join('\n'), false)).toBe(2)
+  })
+
+  test('the current step, still waiting on its result, is skipped', () => {
+    expect(readRun([...reads(4), ...msg([read()], false)].join('\n'), false)).toBe(4)
+    expect(readRun([...reads(4), ...msg([read(), read()], false)].join('\n'), false)).toBe(4)
+  })
+
+  test('a cut tail never counts its oldest message; junk lines are skipped', () => {
+    expect(readRun(reads(4).join('\n'), true)).toBe(3)
+    expect(readRun(['{"type":"assistant","message":{"id":"msg_cut', ...reads(2), '{"type":"user"'].join('\n'), false)).toBe(2)
+    expect(readRun('', false)).toBe(0)
+  })
+})
+
 describe('step', () => {
   test('handoff once at 120k, again only every 10 calls while over; 150k at once', () => {
     const tokens = (i: number) => (i < 3 ? 100_000 : i < 20 ? 125_000 : 151_000)
@@ -116,6 +210,39 @@ describe('step', () => {
     expect(drive(16, { deniedAt: [15] }).out).toEqual([[16, writeText(15)]])
     expect(drive(3, { reading: () => ({ tokens: 155_000 }), build: false, deniedAt: [1] }).out).toEqual([[2, CEILING_TEXT]])
   })
+  test('batching: once at a run of BATCH_K on a read, then only every BATCH_EVERY calls, at most BATCH_MAX times', () => {
+    const now = 1
+    const go = (a: NudgeAgent, over: Partial<Parameters<typeof step>[1]> = {}) =>
+      step(a, { isWrite: false, reading: undefined, build: false, now, canSend: true, isRead: true, readRun: BATCH_K, ...over })
+    expect(go(freshAgent(now), { readRun: BATCH_K - 1 }).texts).toEqual([])
+    expect(go(freshAgent(now), { isRead: false }).texts).toEqual([])
+    expect(go(freshAgent(now), { readRun: undefined }).texts).toEqual([])
+    expect(BATCH_K).toBeGreaterThanOrEqual(3)
+    let a = freshAgent(now)
+    const sentAt: number[] = []
+    for (let i = 1; i <= 100; i++) {
+      const done = go(a)
+      if (done.texts.includes(batchText(BATCH_K))) sentAt.push(i)
+      a = done.next
+    }
+    expect(sentAt).toEqual([1, 1 + BATCH_EVERY, 1 + 2 * BATCH_EVERY].slice(0, BATCH_MAX))
+    expect(a.batchSent).toBe(BATCH_MAX)
+  })
+
+  test('batching: a denied call keeps it due; read-only agent types get it too', () => {
+    const now = 1
+    const denied = step(freshAgent(now), { isWrite: false, reading: undefined, build: false, now, canSend: false, isRead: true, readRun: 9 })
+    expect(denied.texts).toEqual([])
+    const next = step(denied.next, { isWrite: false, reading: undefined, build: false, now, canSend: true, isRead: true, readRun: 9 })
+    expect(next.texts).toEqual([batchText(BATCH_K)])
+  })
+
+  test('batchText says the steps', () => {
+    expect(batchText(4)).toBe(
+      "Your last 4 steps each made one read call. When reads don't depend on each other, send them together in one message; every extra step re-sends your whole context.",
+    )
+  })
+
   test('putAgent keeps the most recently seen agents', () => {
     let map: Record<string, NudgeAgent> = {}
     for (let i = 0; i < MAX_AGENTS + 5; i++) map = putAgent(map, `a${i}`, freshAgent(i))
@@ -189,6 +316,28 @@ describe('tool.call nudges', () => {
   test('sonnet-high is never told to write', async ($, on) => {
     world(on, { text: [userLine('[lane:t] look around'), turn(0, 0, 20_000)].join('\n'), type: 'sonnet-high' })
     for (let i = 1; i <= 16; i++) expect((await glob($, AGENT)).context ?? []).toEqual([])
+  })
+
+  test('a opus-high subagent gets the batching note after BATCH_K single reads, on a read, once', async ($, on) => {
+    world(on, { text: [userLine('[lane:t] look'), turn(0, 0, 20_000), ...reads(BATCH_K)].join('\n'), type: 'opus-high' })
+    expect((await glob($, AGENT)).context ?? []).toEqual([batchText(BATCH_K)])
+    expect((await glob($, AGENT)).context ?? []).toEqual([])
+  })
+
+  test('a sonnet-high subagent gets the batching note after BATCH_K single reads, on a read, once', async ($, on) => {
+    world(on, { text: [userLine('[lane:t] look'), turn(0, 0, 20_000), ...reads(BATCH_K)].join('\n'), type: 'sonnet-high' })
+    expect((await glob($, AGENT)).context ?? []).toEqual([batchText(BATCH_K)])
+    expect((await glob($, AGENT)).context ?? []).toEqual([])
+  })
+
+
+  test('no batching note on the main loop, on a non-read call, or below BATCH_K', async ($, on) => {
+    const disk: Disk = { text: [userLine('[lane:t] look'), turn(0, 0, 20_000), ...reads(BATCH_K)].join('\n'), type: 'opus-high' }
+    world(on, disk)
+    expect((await glob($)).context ?? []).toEqual([])
+    expect((await $.tool.call({ tool: 'Bash', command: 'npm test', agentId: AGENT } as never)).context ?? []).toEqual([])
+    disk.text = [userLine('[lane:t] look'), turn(0, 0, 20_000), ...reads(BATCH_K - 1)].join('\n')
+    expect((await glob($, 'other1')).context ?? []).toEqual([])
   })
 
   test('a broken disk fails open: the call still answers, with no nudge', async ($, on) => {

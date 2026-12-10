@@ -5,6 +5,12 @@
 //    Measured as ~/.claude/tools/agent-context.js does: the latest assistant turn's usage
 //    (input + cache write + cache read + output); a compact_boundary after it means "just compacted".
 // 2. Write early (build agents only): 15 tool calls and nothing written yet, then once more at 30.
+// 3. Batch reads (every subagent type): the last BATCH_K finished steps each made one read call and
+//    this call reads too. At most once per BATCH_EVERY calls, BATCH_MAX times per agent.
+
+import { gitCall } from './rules'
+import { commands } from './shell'
+import type { Shell } from './shell'
 
 export const HANDOFF_TOKENS = 120_000
 export const CEILING_TOKENS = 150_000
@@ -14,6 +20,14 @@ export const WRITE_NUDGE_AT: readonly number[] = [15, 30]
 /** Bytes read off the end of the transcript; a second, bigger read when no turn is in the first. */
 export const TAIL_BYTES = 256 * 1024
 export const TAIL_BYTES_MAX = 2 * 1024 * 1024
+/**
+ * Batching: finished single-read steps in a row before the nudge. Measured 2026-12-10 over the 327
+ * subagent transcripts since 12-09 08:00: K = 4 fires 1.28 times per agent (3: 1.52, 5: 1.07). Runs
+ * of 2 are mostly dependent reads (grep, then read the hit), so never fewer than 3.
+ */
+export const BATCH_K = 4
+export const BATCH_EVERY = 20
+export const BATCH_MAX = 3
 /** Agents kept in state; the least recently seen goes first. */
 export const MAX_AGENTS = 64
 
@@ -22,6 +36,9 @@ export const handoffText = (tokens: number): string =>
 export const CEILING_TEXT = 'Over the 150k ceiling: stop now and report a handoff.'
 export const writeText = (calls: number): string =>
   `${calls} tool calls and nothing written yet: start writing now, and commit or save work in progress after each step so a handoff keeps your work.`
+
+export const batchText = (k: number): string =>
+  `Your last ${k} steps each made one read call. When reads don't depend on each other, send them together in one message; every extra step re-sends your whole context.`
 
 /** Agent types that never write: no write-early nudge. Lower case. */
 const READ_ONLY_TYPES = new Set(['sonnet-high', 'explore', 'plan', 'web-fetch'])
@@ -44,6 +61,10 @@ export type NudgeAgent = {
   build?: boolean
   /** Last seen, ms since the epoch: pruning order. */
   seen: number
+  /** Batching nudges sent; absent in state stored before them. */
+  batchSent?: number
+  /** `calls` when the last batching nudge went out. */
+  batchAt?: number
 }
 
 export const freshAgent = (now: number): NudgeAgent => ({ calls: 0, wrote: false, writeSent: 0, level: 0, levelAt: 0, seen: now })
@@ -111,6 +132,115 @@ export function isWriteCall(tool: string, input: Record<string, unknown>): boole
   return false
 }
 
+/* ------------------------------------------------------------ read-only calls */
+
+const READ_TOOLS = new Set(['Read', 'Grep', 'Glob'])
+/** Programs that only read (or only move the shell, or print), whatever their arguments; sed, find, sort and git are checked below. */
+const READ_PROGRAMS = new Set([
+  'cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'wc', 'cd', 'pwd', 'echo', 'cut', 'tr', 'nl', 'file', 'stat', 'du',
+  'basename', 'dirname', 'realpath', 'which', 'jq', 'true',
+  // PowerShell, lower case
+  'get-content', 'gc', 'type', 'select-string', 'sls', 'get-childitem', 'gci', 'dir', 'select-object', 'select', 'measure-object',
+  'measure', 'get-item', 'gi', 'test-path', 'resolve-path', 'get-location', 'set-location', 'sl', 'chdir', 'pushd', 'push-location',
+  'format-table', 'ft', 'format-list', 'fl', 'out-string', 'sort-object',
+])
+const GIT_READS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'blame'])
+const FIND_ACTIONS = /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/
+
+/** A `>` that writes a file: any redirect except to another descriptor or the null device. Quotes are data. */
+function hasWriteRedirect(raw: string): boolean {
+  const bare = raw.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+  for (const m of bare.matchAll(/>+\|?\s*([^\s;|&<>)]*)/g)) {
+    const target = m[1] ?? ''
+    if (/^&[\d-]?$/.test(target) || (target === '' && bare[(m.index ?? 0) + m[0].length] === '&')) continue
+    if (/^(?:\/dev\/null|\$null|nul)$/i.test(target)) continue
+    return true
+  }
+  return false
+}
+
+/** One simple command that only reads. */
+function isReadCommand(name: string, args: readonly string[]): boolean {
+  if (READ_PROGRAMS.has(name)) return true
+  if (name === 'sed') {
+    const inPlace = args.some(a => /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'))
+    const quiet = args.some(a => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a) || a === '--quiet' || a === '--silent')
+    return quiet && !inPlace
+  }
+  if (name === 'find') return !args.some(a => FIND_ACTIONS.test(a))
+  if (name === 'sort' || name === 'sort-object') return !args.some(a => /^-[a-zA-Z]*o/.test(a) || a.startsWith('--output'))
+  if (name === 'git') {
+    const g = gitCall(args)
+    return g !== undefined && GIT_READS.has(g.sub) && !g.args.some(a => a.startsWith('--output'))
+  }
+  return false
+}
+
+/**
+ * The call only reads: Read, Grep or Glob, or a shell command line whose every command is a plain
+ * read with no file redirect and no command substitution. Anything unsure is not a read.
+ */
+export function isReadCall(tool: string, input: Record<string, unknown>): boolean {
+  if (READ_TOOLS.has(tool)) return true
+  if (tool !== 'Bash' && tool !== 'PowerShell') return false
+  const cmd = input.command
+  if (typeof cmd !== 'string' || cmd.trim() === '') return false
+  if (/\$\(|`/.test(cmd.replace(/'[^']*'/g, "''"))) return false // a substitution runs code we cannot see
+  const shell: Shell = tool === 'Bash' ? 'bash' : 'ps'
+  let cmds: ReturnType<typeof commands>
+  try {
+    cmds = commands(cmd, shell)
+  } catch {
+    return false
+  }
+  if (cmds.length === 0) return false
+  return cmds.every(c => isReadCommand(c.name, c.args) && !hasWriteRedirect(c.raw))
+}
+
+/**
+ * Finished single-read steps in a row at the end of a transcript tail: assistant messages (one per
+ * message.id; the transcript writes a line per content block) whose every tool call has its result,
+ * each with exactly one call, a read. A trailing message still waiting on a result (the current step)
+ * is skipped. `isCut`: the tail starts mid-file, so its oldest message may be partial and never counts.
+ */
+export function readRun(text: string, isCut: boolean, cap = 16): number {
+  type Msg = { calls: { id: string; tool: string; input: Record<string, unknown> }[] }
+  const msgs = new Map<string, Msg>()
+  const done = new Set<string>()
+  for (const line of text.split('\n')) {
+    if (line.includes('"type":"user"')) {
+      if (!line.includes('"tool_result"')) continue
+      for (const m of line.matchAll(/"tool_use_id":"([^"\\]+)"/g)) done.add(m[1] as string)
+      continue
+    }
+    if (!line.includes('"type":"assistant"')) continue
+    let j: any
+    try {
+      j = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (j?.type !== 'assistant' || typeof j.message?.id !== 'string') continue
+    let msg = msgs.get(j.message.id)
+    if (msg === undefined) msgs.set(j.message.id, (msg = { calls: [] }))
+    const content = Array.isArray(j.message.content) ? j.message.content : []
+    for (const b of content) {
+      if (b?.type === 'tool_use' && typeof b.id === 'string') msg.calls.push({ id: b.id, tool: String(b.name ?? ''), input: b.input ?? {} })
+    }
+  }
+  const list = [...msgs.values()]
+  if (isCut) list.shift()
+  let i = list.length - 1
+  while (i >= 0 && list[i]!.calls.some(c => !done.has(c.id))) i--
+  let run = 0
+  for (; i >= 0 && run < cap; i--) {
+    const calls = list[i]!.calls
+    if (calls.length !== 1 || !isReadCall(calls[0]!.tool, calls[0]!.input)) break
+    run++
+  }
+  return run
+}
+
 /**
  * One tool call of an agent: the next state and the nudges to add as context. `reading` is the
  * context measure (undefined when it could not be read: no handoff change). `canSend` false (the
@@ -118,7 +248,17 @@ export function isWriteCall(tool: string, input: Record<string, unknown>): boole
  */
 export function step(
   prev: NudgeAgent,
-  call: { isWrite: boolean; reading: Reading; build: boolean | undefined; now: number; canSend: boolean },
+  call: {
+    isWrite: boolean
+    reading: Reading
+    build: boolean | undefined
+    now: number
+    canSend: boolean
+    /** This call only reads (Read, Grep, Glob, a read-only shell line). */
+    isRead?: boolean
+    /** Finished single-read steps just before this one; undefined when unknown (no batching nudge). */
+    readRun?: number | undefined
+  },
 ): { next: NudgeAgent; texts: string[] } {
   const a: NudgeAgent = { ...prev, calls: prev.calls + 1, seen: call.now, build: call.build ?? prev.build, wrote: prev.wrote || call.isWrite }
   const texts: string[] = []
@@ -142,6 +282,16 @@ export function step(
   if (a.build === true && !a.wrote && at !== undefined && a.calls >= at && call.canSend) {
     texts.push(writeText(at))
     a.writeSent += 1
+  }
+
+  const sent = a.batchSent ?? 0
+  const run = call.readRun
+  if (call.isRead === true && run !== undefined && run >= BATCH_K && sent < BATCH_MAX && call.canSend) {
+    if (sent === 0 || a.calls - (a.batchAt ?? 0) >= BATCH_EVERY) {
+      texts.push(batchText(BATCH_K))
+      a.batchSent = sent + 1
+      a.batchAt = a.calls
+    }
   }
   return { next: a, texts }
 }

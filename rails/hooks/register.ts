@@ -1,7 +1,7 @@
 import type { EngineInterface, Hook, Register } from 'claude-code'
 
 import type { RailsNudges, RailsSession } from '../types'
-import { agentTranscript, briefOf, freshAgent, isBuildAgent, isWriteCall, putAgent, readTail, step, TAIL_BYTES, TAIL_BYTES_MAX } from './nudges'
+import { agentTranscript, briefOf, freshAgent, isBuildAgent, isReadCall, isWriteCall, putAgent, readRun, readTail, step, TAIL_BYTES, TAIL_BYTES_MAX } from './nudges'
 import type { Reading } from './nudges'
 import { toolMatches } from './rules'
 import type { Ctx, PinText, Rule, ToolInput } from './rules'
@@ -179,16 +179,30 @@ async function statusText($: EngineInterface): Promise<string> {
   return lines.join('\n')
 }
 
-/** The context reading off the end of a subagent's transcript; undefined when it cannot be read. */
-async function measure($: EngineInterface, file: string): Promise<Reading> {
+type Measure = { reading: Reading; readRun: number | undefined }
+
+/**
+ * The context reading off the end of a subagent's transcript, and (when `wantRun`) the finished
+ * single-read steps before this call, from the same first tail read; undefined when it cannot be read.
+ */
+async function measure($: EngineInterface, file: string, wantRun: boolean): Promise<Measure> {
   const st = await $.fs.stat(file)
-  if (st.kind !== 'file' || st.size === 0) return undefined
+  if (st.kind !== 'file' || st.size === 0) return { reading: undefined, readRun: undefined }
+  let run: number | undefined
   for (const len of [TAIL_BYTES, TAIL_BYTES_MAX]) {
     const n = Math.min(len, st.size)
-    const r = readTail(await $.fs.read(file, { offset: st.size - n, length: n }))
-    if (r !== undefined || n === st.size) return r
+    const text = await $.fs.read(file, { offset: st.size - n, length: n })
+    if (wantRun && run === undefined) {
+      try {
+        run = readRun(text, n < st.size)
+      } catch {
+        run = undefined
+      }
+    }
+    const r = readTail(text)
+    if (r !== undefined || n === st.size) return { reading: r, readRun: run }
   }
-  return undefined
+  return { reading: undefined, readRun: run }
 }
 
 /** Build agent or not: the engine's agent type first, then the brief (read once per agent). */
@@ -212,17 +226,20 @@ async function buildKind($: EngineInterface, agentId: string, file: string | und
 }
 
 /**
- * Handoff and write-early nudges for one subagent tool call, as context strings. Never throws
+ * Handoff, write-early and batching nudges for one subagent tool call, as context strings. Never throws
  * (fails open: no nudge). Runs beside the call; the caller awaits it after `next`.
  */
 async function nudgesFor($: EngineInterface, agentId: string, tool: string, input: Record<string, unknown>, wasDenied: Promise<boolean>): Promise<string[]> {
   try {
     const { transcriptPath } = await $.session.info()
     const file = agentTranscript(transcriptPath, agentId)
-    const [reading, prior] = await Promise.all([
-      file === undefined ? undefined : measure($, file).catch(() => undefined),
+    const isRead = isReadCall(tool, input)
+    const [measured, prior] = await Promise.all([
+      file === undefined ? undefined : measure($, file, isRead).catch(() => undefined),
       $.state.get(NUDGES).then(s => s.value?.[agentId]),
     ])
+    const reading = measured?.reading
+    const run = measured?.readRun
     const build = prior?.build ?? (await buildKind($, agentId, file))
     const canSend = !(await wasDenied)
     const isWrite = canSend && isWriteCall(tool, input) // a denied edit wrote nothing
@@ -231,7 +248,7 @@ async function nudgesFor($: EngineInterface, agentId: string, tool: string, inpu
     for (let tries = 0; tries < 10; tries++) {
       const { value, version } = await $.state.get(NUDGES)
       const map: RailsNudges = value ?? {}
-      const done = step(map[agentId] ?? freshAgent(now), { isWrite, reading, build, now, canSend })
+      const done = step(map[agentId] ?? freshAgent(now), { isWrite, reading, build, now, canSend, isRead, readRun: run })
       const { isSet } = await $.state.set(NUDGES, putAgent(map, agentId, done.next), { ifVersion: version })
       if (isSet) {
         texts = done.texts

@@ -30,6 +30,8 @@ export type RailsNudgeAgent = {
   levelAt: number
   build?: boolean
   seen: number
+  batchSent?: number
+  batchAt?: number
 }
 export type RailsNudges = { [agentId: string]: RailsNudgeAgent }
 
