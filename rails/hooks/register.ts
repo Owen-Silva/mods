@@ -1,6 +1,8 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Hook, Register } from 'claude-code'
 
-import type { RailsSession } from '../types'
+import type { RailsNudges, RailsSession } from '../types'
+import { agentTranscript, briefOf, freshAgent, isBuildAgent, isWriteCall, putAgent, readTail, step, TAIL_BYTES, TAIL_BYTES_MAX } from './nudges'
+import type { Reading } from './nudges'
 import { toolMatches } from './rules'
 import type { Ctx, PinText, Rule, ToolInput } from './rules'
 // The active rule set: hooks/rules.local.ts, machine-local config (gitignored). When that
@@ -11,6 +13,7 @@ import { LOCAL_MISSING, PIN_TEXT, RULES } from './rules.local'
 import { capital, DEFAULT_NAME, readUser, userWarning } from './user'
 
 const SESSION = { plugin: 'rails', key: 'session' } as const
+const NUDGES = { plugin: 'rails', key: 'nudges' } as const
 const EMPTY: RailsSession = { prompt: null, off: [], allow: [], denies: {}, pin: null }
 
 /** Prompt origins that are the user themself: typed, from their phone, or the SDK host they drive. */
@@ -176,6 +179,116 @@ async function statusText($: EngineInterface): Promise<string> {
   return lines.join('\n')
 }
 
+/** The context reading off the end of a subagent's transcript; undefined when it cannot be read. */
+async function measure($: EngineInterface, file: string): Promise<Reading> {
+  const st = await $.fs.stat(file)
+  if (st.kind !== 'file' || st.size === 0) return undefined
+  for (const len of [TAIL_BYTES, TAIL_BYTES_MAX]) {
+    const n = Math.min(len, st.size)
+    const r = readTail(await $.fs.read(file, { offset: st.size - n, length: n }))
+    if (r !== undefined || n === st.size) return r
+  }
+  return undefined
+}
+
+/** Build agent or not: the engine's agent type first, then the brief (read once per agent). */
+async function buildKind($: EngineInterface, agentId: string, file: string | undefined): Promise<boolean | undefined> {
+  let type: string | undefined
+  try {
+    type = (await $.agent.list()).find(a => a.id === agentId)?.type
+  } catch {
+    type = undefined
+  }
+  let brief = ''
+  if (file !== undefined) {
+    try {
+      brief = briefOf(await $.fs.read(file, { offset: 0, length: 64 * 1024 }))
+    } catch {
+      brief = ''
+    }
+  }
+  if (type === undefined && brief === '') return undefined
+  return isBuildAgent(type, brief)
+}
+
+/**
+ * Handoff and write-early nudges for one subagent tool call, as context strings. Never throws
+ * (fails open: no nudge). Runs beside the call; the caller awaits it after `next`.
+ */
+async function nudgesFor($: EngineInterface, agentId: string, tool: string, input: Record<string, unknown>, wasDenied: Promise<boolean>): Promise<string[]> {
+  try {
+    const { transcriptPath } = await $.session.info()
+    const file = agentTranscript(transcriptPath, agentId)
+    const [reading, prior] = await Promise.all([
+      file === undefined ? undefined : measure($, file).catch(() => undefined),
+      $.state.get(NUDGES).then(s => s.value?.[agentId]),
+    ])
+    const build = prior?.build ?? (await buildKind($, agentId, file))
+    const canSend = !(await wasDenied)
+    const isWrite = canSend && isWriteCall(tool, input) // a denied edit wrote nothing
+    const now = await $.clock.now()
+    let texts: string[] = []
+    for (let tries = 0; tries < 10; tries++) {
+      const { value, version } = await $.state.get(NUDGES)
+      const map: RailsNudges = value ?? {}
+      const done = step(map[agentId] ?? freshAgent(now), { isWrite, reading, build, now, canSend })
+      const { isSet } = await $.state.set(NUDGES, putAgent(map, agentId, done.next), { ifVersion: version })
+      if (isSet) {
+        texts = done.texts
+        break
+      }
+    }
+    return texts
+  } catch {
+    return []
+  }
+}
+
+/** The rule checks of a tool call; the one tool.call hook runs them, with the agent nudges around them in a subagent. */
+const guard: Hook<'tool.call'> = async ($, e, next) => {
+  const input = e as unknown as ToolInput
+  const rules = RULES.filter(rule => toolMatches(rule, input.tool))
+  if (rules.length === 0) return next(e)
+
+  const s = await load($)
+  const ctx = context($, next.origin.plugin === 'engine')
+  for (const rule of rules) {
+    if (s.off.includes(rule.id)) continue
+    const hit = await rule.check(input, ctx)
+    if (hit === undefined) continue
+
+    if (authorizes(rule, s, await $.clock.now())) {
+      $.ui.toast(`rails: ${rule.id} allowed, your last prompt authorized it`)
+      continue
+    }
+    let isBypass = false
+    await mutate($, cur => {
+      isBypass = cur.allow.includes(rule.id)
+      return isBypass ? { ...cur, allow: cur.allow.filter(id => id !== rule.id) } : cur
+    })
+    if (isBypass) {
+      $.ui.toast(`rails: ${rule.id} let through once (/rails allow)`)
+      continue
+    }
+
+    await mutate($, cur => ({ ...cur, denies: { ...cur.denies, [rule.id]: (cur.denies[rule.id] ?? 0) + 1 } }))
+    $.ui.toast(`rails blocked ${rule.id}: ${short(hit)}`, { timeoutMs: 10_000 })
+    const unlock = rule.unlock === undefined ? '' : ` It unlocks when ${rule.unlock.hint}.`
+    // Who can type /rails: the model reads this too, and must not take it as something it can do.
+    // readUser never throws; the guard here is belt and braces, since a throw would reach .catch and let the call through.
+    let who = capital(DEFAULT_NAME)
+    try {
+      who = capital((await readUser($)).name)
+    } catch {
+      // keep the default name; the deny still goes out
+    }
+    return {
+      deny: `[rails/${rule.id}] ${rule.reason(hit, input)}${unlock} ${who} can let one call through with /rails allow ${rule.id}.`,
+    }
+  }
+  return next(e)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -202,48 +315,25 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Agent nudges (hooks/nudges.ts): subagent calls only, added as context after the call,
+  // never a block. Measured beside the call; any failure means no nudge.
   on('tool.call', async ($, e, next) => {
-    const input = e as unknown as ToolInput
-    const rules = RULES.filter(rule => toolMatches(rule, input.tool))
-    if (rules.length === 0) return next(e)
-
-    const s = await load($)
-    const ctx = context($, next.origin.plugin === 'engine')
-    for (const rule of rules) {
-      if (s.off.includes(rule.id)) continue
-      const hit = await rule.check(input, ctx)
-      if (hit === undefined) continue
-
-      if (authorizes(rule, s, await $.clock.now())) {
-        $.ui.toast(`rails: ${rule.id} allowed, your last prompt authorized it`)
-        continue
-      }
-      let isBypass = false
-      await mutate($, cur => {
-        isBypass = cur.allow.includes(rule.id)
-        return isBypass ? { ...cur, allow: cur.allow.filter(id => id !== rule.id) } : cur
-      })
-      if (isBypass) {
-        $.ui.toast(`rails: ${rule.id} let through once (/rails allow)`)
-        continue
-      }
-
-      await mutate($, cur => ({ ...cur, denies: { ...cur.denies, [rule.id]: (cur.denies[rule.id] ?? 0) + 1 } }))
-      $.ui.toast(`rails blocked ${rule.id}: ${short(hit)}`, { timeoutMs: 10_000 })
-      const unlock = rule.unlock === undefined ? '' : ` It unlocks when ${rule.unlock.hint}.`
-      // Who can type /rails: the model reads this too, and must not take it as something it can do.
-      // readUser never throws; the guard here is belt and braces, since a throw would reach .catch and let the call through.
-      let who = capital(DEFAULT_NAME)
-      try {
-        who = capital((await readUser($)).name)
-      } catch {
-        // keep the default name; the deny still goes out
-      }
-      return {
-        deny: `[rails/${rule.id}] ${rule.reason(hit, input)}${unlock} ${who} can let one call through with /rails allow ${rule.id}.`,
-      }
+    const agentId = e.agentId
+    if (agentId === undefined || agentId === '') return guard($, e, next)
+    let denied: (d: boolean) => void = () => {}
+    const wasDenied = new Promise<boolean>(res => (denied = res))
+    const pending = nudgesFor($, agentId, e.tool, e as unknown as Record<string, unknown>, wasDenied)
+    let r: Awaited<ReturnType<typeof next>>
+    try {
+      r = await guard($, e, next)
+    } catch (err) {
+      denied(true)
+      throw err
     }
-    return next(e)
+    denied(r.deny !== undefined)
+    const texts = await pending
+    if (texts.length === 0 || r.deny !== undefined) return r
+    return { ...r, context: [...(r.context ?? []), ...texts] }
   }).catch(($, e, next) => {
     // A broken check must not block the user's work, but it must not be silent either.
     $.ui.toast(`rails: check failed (${next.error.message ?? next.error.kind}); call allowed unchecked`, { timeoutMs: 10_000 })

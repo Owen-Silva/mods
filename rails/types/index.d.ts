@@ -21,8 +21,20 @@ export type RailsSession = {
   pin?: RailsPin | null
 }
 
+/** Agent nudges (hooks/nudges.ts): what each subagent's nudges have done, by agent id. */
+export type RailsNudgeAgent = {
+  calls: number
+  wrote: boolean
+  writeSent: number
+  level: number
+  levelAt: number
+  build?: boolean
+  seen: number
+}
+export type RailsNudges = { [agentId: string]: RailsNudgeAgent }
+
 declare module 'claude-code' {
   interface PluginState {
-    rails: { session: RailsSession }
+    rails: { session: RailsSession; nudges: RailsNudges }
   }
 }
