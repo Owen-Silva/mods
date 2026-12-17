@@ -238,7 +238,7 @@ describe('step', () => {
       if (done.texts.includes(batchText(BATCH_K))) sentAt.push(i)
       a = done.next
     }
-    expect(sentAt).toEqual([1, 1 + BATCH_EVERY, 1 + 2 * BATCH_EVERY].slice(0, BATCH_MAX))
+    expect(sentAt).toEqual(Array.from({ length: BATCH_MAX }, (_, n) => 1 + n * BATCH_EVERY))
     expect(a.batchSent).toBe(BATCH_MAX)
   })
 
@@ -251,9 +251,13 @@ describe('step', () => {
   })
 
   test('batchText says the steps', () => {
-    expect(batchText(4)).toBe(
-      "Your last 4 steps each made one read call. When reads don't depend on each other, send them together in one message; every extra step re-sends your whole context.",
+    expect(batchText(3)).toBe(
+      'Your last 3 steps were single read calls (grep/sed/Read). Put the next greps, sed ranges and git reads in ONE Bash call joined with `;`, or several tool calls in one message.',
     )
+  })
+
+  test('batching settings from the 12-16 audit: K 3, every 8 calls, at most 8 per agent', () => {
+    expect([BATCH_K, BATCH_EVERY, BATCH_MAX]).toEqual([3, 8, 8])
   })
 
   test('putAgent keeps the most recently seen agents', () => {

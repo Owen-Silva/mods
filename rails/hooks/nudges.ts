@@ -6,7 +6,8 @@
 //    (input + cache write + cache read + output); a compact_boundary after it means "just compacted".
 // 2. Write early (build agents only): 15 tool calls and nothing written yet, then once more at 30.
 // 3. Batch reads (every subagent type): the last BATCH_K finished steps each made one read call and
-//    this call reads too. At most once per BATCH_EVERY calls, BATCH_MAX times per agent.
+//    this call reads too (Read/Grep/Glob, or shell reads: grep, sed -n, ls, cat, git status/diff/log/show...).
+//    At most once per BATCH_EVERY calls, BATCH_MAX times per agent.
 
 import { gitCall } from './rules'
 import { commands } from './shell'
@@ -24,10 +25,12 @@ export const TAIL_BYTES_MAX = 2 * 1024 * 1024
  * Batching: finished single-read steps in a row before the nudge. Measured 2026-12-10 over the 327
  * subagent transcripts since 12-09 08:00: K = 4 fires 1.28 times per agent (3: 1.52, 5: 1.07). Runs
  * of 2 are mostly dependent reads (grep, then read the hit), so never fewer than 3.
+ * 2026-12-16 batching audit: K 4 -> 3, EVERY 20 -> 8, MAX 3 -> 8. With the old cap, 145 of 446
+ * agents used all 3 nudges and the next turn was still single-call 89% of the time.
  */
-export const BATCH_K = 4
-export const BATCH_EVERY = 20
-export const BATCH_MAX = 3
+export const BATCH_K = 3
+export const BATCH_EVERY = 8
+export const BATCH_MAX = 8
 /** Agents kept in state; the least recently seen goes first. */
 export const MAX_AGENTS = 64
 
@@ -38,7 +41,7 @@ export const writeText = (calls: number): string =>
   `${calls} tool calls and nothing written yet: start writing now, and commit or save work in progress after each step so a handoff keeps your work.`
 
 export const batchText = (k: number): string =>
-  `Your last ${k} steps each made one read call. When reads don't depend on each other, send them together in one message; every extra step re-sends your whole context.`
+  `Your last ${k} steps were single read calls (grep/sed/Read). Put the next greps, sed ranges and git reads in ONE Bash call joined with \`;\`, or several tool calls in one message.`
 
 /** Agent types that never write: no write-early nudge. Lower case. */
 const READ_ONLY_TYPES = new Set(['sonnet-high', 'explore', 'plan', 'web-fetch'])
