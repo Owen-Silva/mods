@@ -98,7 +98,6 @@ declare module 'claude-code' {
     fleet: {
       agents: Record<string, FleetAgent>
       probe: FleetProbe
-      capWarned: boolean
       tick: number
     }
   }

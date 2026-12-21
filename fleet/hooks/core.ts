@@ -3,7 +3,6 @@ import type { FleetAgent } from '../types/index'
 
 export const WARN = 0.32 // hand off here
 export const CEILING = 0.4 // never past here
-export const CAP = 5 // running agents before the machine lags
 export const RECENT_MS = 30 * 60 * 1000 // finished agents stay listed this long
 export const MAX_FINISHED = 12
 
@@ -153,7 +152,7 @@ export function summarize(agents: Record<string, FleetAgent>): Summary {
 /** The band's one line, or null when nothing runs. */
 export function bandText(s: Summary, probeError?: string): string | null {
   if (s.running === 0) return null
-  const parts = [`${s.running} agent${s.running === 1 ? '' : 's'}${s.running > CAP ? ` (over cap ${CAP})` : ''}`]
+  const parts = [`${s.running} agent${s.running === 1 ? '' : 's'}`]
   parts.push(s.peak ? `peak ctx ${pctText(s.peak.pct)} (${s.peak.lane})` : 'peak ctx --')
   parts.push(`${s.over32} over 32%`)
   if (s.unread > 0) parts.push(`${s.unread} not read yet`)

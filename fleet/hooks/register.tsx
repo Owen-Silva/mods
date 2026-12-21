@@ -1,6 +1,6 @@
 // fleet: live visibility into this session's subagents, against the user's agent
-// rules (~/.claude/CLAUDE.md): hand off at 32% context, never pass 40%, at
-// most 5 running at once, every brief tagged [lane:<name>].
+// rules (~/.claude/CLAUDE.md): hand off at 32% context, never pass 40%,
+// every brief tagged [lane:<name>].
 //
 // Data: each subagent request's usage, live, from `turn.step` (its `agentId`
 // names the loop): input + cache writes + cache reads + output, the count
@@ -13,7 +13,6 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { FleetAgent, FleetProbe } from '../types'
 import {
-  CAP,
   COLORS,
   RECENT_MS,
   applyProbe,
@@ -64,7 +63,6 @@ const TOAST_MS = 10_000
 
 const agentsA = atom({ plugin: 'fleet', key: 'agents' } as const, {})
 const probeA = atom({ plugin: 'fleet', key: 'probe' } as const, { isOk: true, at: 0 })
-const capA = atom({ plugin: 'fleet', key: 'capWarned' } as const, false)
 const tickA = atom({ plugin: 'fleet', key: 'tick' } as const, 0)
 
 const ACCENT = '#8a9bb0' // the one muted accent: a slate blue-grey
@@ -75,28 +73,12 @@ const why = (err: unknown) => (err instanceof Error ? err.message : String(err))
 /** Writes the rows through `change`, then shows the threshold toasts it found. */
 async function commit($: EngineInterface, change: (cur: Record<string, FleetAgent>) => Record<string, FleetAgent>) {
   let alerts: Alert[] = []
-  const after = await update($, agentsA, cur => {
+  await update($, agentsA, cur => {
     const checked = crossings(change(cur ?? {}))
     alerts = checked.alerts // reset on every try, so a retried write toasts once
     return checked.agents
   })
   for (const a of alerts) $.ui.toast(a.text, { timeoutMs: TOAST_MS })
-  await checkCap($, after)
-}
-
-/** One toast when running agents first exceed the cap; re-armed once back under it. */
-async function checkCap($: EngineInterface, agents: Record<string, FleetAgent>) {
-  const running = summarize(agents).running
-  let fire = false
-  await update($, capA, was => {
-    fire = false
-    if (running > CAP && !was) {
-      fire = true
-      return true
-    }
-    return running > CAP
-  })
-  if (fire) $.ui.toast(`fleet: ${running} agents running, over the cap of ${CAP}: his PC lags. Hold new spawns.`, { timeoutMs: TOAST_MS })
 }
 
 /** Whether the file is on disk; a Git Bash `/c/...` path is also tried as `c:/...`. */
@@ -227,7 +209,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'fleet',
-      description: 'Subagents of this session: lane, model, elapsed, context % (32/40 rule), cap 5. /fleet close (or Esc) closes it',
+      description: 'Subagents of this session: lane, model, elapsed, context % (32/40 rule). /fleet close (or Esc) closes it',
       immediate: true,
     })
     try {
@@ -346,7 +328,7 @@ export const register: Register = on => {
     if (text === null || e.props.hasSurvey) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
-    const level = s.over40 > 0 ? 'over' : s.over32 > 0 || s.running > CAP ? 'warn' : 'ok'
+    const level = s.over40 > 0 ? 'over' : s.over32 > 0 ? 'warn' : 'ok'
     const mine = (
       <Box key="fleet-band" flexDirection="row" width={e.props.bodyColumns}>
         <Text color={ACCENT}>fleet </Text>
@@ -376,7 +358,6 @@ export const register: Register = on => {
     const c = columnsFor(e.props.bodyColumns)
     const head = (label: string, n: number) => (n > 0 ? fit(label, n) : '')
 
-    const capColor = s.running > CAP ? COLORS.warn : undefined
     const notes = rows.filter(a => a.note && a.ctx === undefined)
 
     /** A finished agent's receipt, one compact line under its row; a missing file in red. */
@@ -430,10 +411,9 @@ export const register: Register = on => {
       <Box flexDirection="column">
         {/* 4 columns short of the body: the engine's close x sits at the top-right of this row. */}
         <Box key="head" flexDirection="row" width={Math.max(10, e.props.bodyColumns - 4)} overflow="hidden">
-          <Text bold color={capColor}>
+          <Text bold>
             {s.running} running
           </Text>
-          <Text dimColor> / cap {CAP}</Text>
           <Text dimColor>
             {'  ·  '}
             {s.over32} over 32%{'  ·  '}

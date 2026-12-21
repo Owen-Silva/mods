@@ -117,17 +117,32 @@ test('band shows running agents with the peak lane; toasts at 32% once; nothing 
   expect(await after.find({ key: 'fleet-band' })).toBeUndefined()
 })
 
-test('cap: one toast when a sixth agent runs', async ($, on) => {
+test('12 running agents: the plain count, no cap text, no toast, no warn color', async ($, on) => {
   const w: World = { toasts: [], listed: [], probe: 'ok' }
   const clock = world(on, w)
   answerSteps(on, {})
-  for (let i = 1; i <= 6; i++) w.listed.push({ id: `x${i}`, description: `Job ${i}`, type: 'opus-high', status: 'running' })
+  for (let i = 1; i <= 12; i++) w.listed.push({ id: i === 1 ? 'a1' : `x${i}`, description: `Job ${i}`, type: 'opus-high', status: 'running' })
   await spawn($, {prompt: '[lane:mod-rails] go', description: 'Build rails', subagentType: 'opus-high' })
   await clock.advance(1500)
   await clock.settle()
   await clock.advance(12_000)
   await clock.settle()
-  expect(w.toasts.filter(t => /over the cap of 5/.test(t))).toHaveLength(1)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const band = await $.ui.mount({ plugin: 'fleet', surface, ...BAND })
+    const bandText = (await band.find({ key: 'fleet-band' }))?.text
+    expect(bandText).toMatch(/12 agents · /)
+    expect(bandText).not.toMatch(/\bcap\b/i)
+    expect((await band.find({ type: 'Text', text: /12 agents/ }))?.props.color).toBeUndefined()
+    await band.unmount()
+    const pane = await $.ui.mount({ plugin: 'fleet', surface, ...PANE })
+    const headText = (await pane.find({ key: 'head' }))?.text
+    expect(headText).toMatch(/^12 running  ·  0 over 32%/)
+    expect(headText).not.toMatch(/\bcap\b/i)
+    expect((await pane.find({ type: 'Text', text: /12 running/ }))?.props.color).toBeUndefined()
+    await pane.unmount()
+  }
+  expect(w.toasts).toHaveLength(0)
 })
 
 test('pane lists each agent with lane, model, state, context; reader failure is said', async ($, on) => {
@@ -145,7 +160,7 @@ test('pane lists each agent with lane, model, state, context; reader failure is 
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const pane = await $.ui.mount({ plugin: 'fleet', surface, ...PANE })
-    expect((await pane.find({ key: 'head' }))?.text).toMatch(/^2 running \/ cap 5/)
+    expect((await pane.find({ key: 'head' }))?.text).toMatch(/^2 running  ·  0 over 32%/)
     const row = await pane.find({ key: 'row-a1' })
     expect(row?.text).toMatch(/mod-rails/)
     expect(row?.text).toMatch(/opus-high · opus-5-5/)

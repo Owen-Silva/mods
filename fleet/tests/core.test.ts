@@ -81,10 +81,10 @@ describe('core', () => {
     expect(bandText(summarize(agents), 'node exited 1')).toMatch(/transcripts unreadable: node exited 1$/)
   })
 
-  test('band names the cap once past 5', () => {
+  test('band gives the plain count, however many run', () => {
     const many: Record<string, FleetAgent> = {}
-    for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) many[id] = agent(id)
-    expect(bandText(summarize(many))).toMatch(/^6 agents \(over cap 5\)/)
+    for (let i = 1; i <= 12; i++) many[`x${i}`] = agent(`x${i}`)
+    expect(bandText(summarize(many))).toBe('12 agents · peak ctx -- · 0 over 32% · 12 not read yet')
   })
 
   test('list merge: new rows, statuses, end time when seen stopping', () => {
