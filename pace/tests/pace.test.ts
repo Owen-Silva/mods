@@ -42,7 +42,7 @@ describe('verdicts', () => {
     expect(v.burnPerHour).toBe(8)
     expect(v.projectedFinal).toBe(40)
     expect(v.extraRounds).toBe(9) // (100 - 5 - 40) / 6
-    expect(v.recommendedAgents).toBe(5) // capped at 5 at once
+    expect(v.recommendedAgents).toBe(27) // (100 - 5 - 40) / 2: the budget is the only bound
     expect(bandLine(v)).toBe('5H 20% · 2h30m left · under pace — room for ~9 more rounds of 3 agents · WK 52% · $12.40')
   })
 
@@ -90,6 +90,8 @@ describe('verdicts', () => {
     expect(v.verdict).toBe('early')
     expect(v.burnPerHour).toBeNull()
     expect(v.extraRounds).toBe(15) // (100 - 5 - 3) / 6
+    expect(v.recommendedAgents).toBe(46) // (100 - 5 - 3) / 2
+    expect(paceView(snap(97, WINDOW_MS / MIN - 10)).recommendedAgents).toBe(0) // into the margin: never negative
     expect(bandLine(v)).toContain('early (10m in, pace readable at 20m)')
   })
 
@@ -137,7 +139,8 @@ describe('prompt section and Pace tool', () => {
   })
 
   test('the tool recommends a round when under pace, and says why when data is missing', () => {
-    expect(toolText(paceView(snap(20, 150)))).toContain('next round   up to 5 agents now (~10% of 5H)')
+    expect(toolText(paceView(snap(20, 150)))).toContain('next round   up to 27 agents now (~54% of 5H)')
+    expect(toolText(paceView(snap(20, 150)))).not.toMatch(/max \d+|at once/)
     expect(toolText(paceView({ now: NOW, reading: null, reason: 'no statusline file', costUsd: null }))).toContain('no reading — no statusline file')
   })
 })

@@ -11,8 +11,6 @@ export const WINDOW_MS = 5 * HOUR
 export const PCT_PER_ROUND_OF_3 = 6
 export const AGENTS_PER_ROUND = 3
 export const PCT_PER_AGENT = PCT_PER_ROUND_OF_3 / AGENTS_PER_ROUND
-/** The CPU cap: no more than ~5 agents at once. */
-export const MAX_CONCURRENT_AGENTS = 5
 /** Points kept back for the main session's own turns. */
 export const MARGIN_PCT = 5
 /** "Hot": at the current burn, 100% lands more than this long before the reset. */
@@ -114,7 +112,8 @@ export type PaceView = {
   freeResetUsedAt: number | null
 }
 
-const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n))
+/** Agents the spare 5H points pay for. No fixed count: the budget is the only bound. */
+const agentsFor = (spare: number) => Math.max(0, Math.floor(spare / PCT_PER_AGENT))
 
 /** Turns a snapshot into the verdict and every figure the surfaces show. */
 export function paceView(snap: PaceSnapshot): PaceView {
@@ -158,7 +157,7 @@ export function paceView(snap: PaceSnapshot): PaceView {
       hitBeforeResetMs: null,
       spare,
       extraRounds: Math.max(0, Math.floor(spare / PCT_PER_ROUND_OF_3)),
-      recommendedAgents: clamp(Math.floor(spare / PCT_PER_AGENT), 0, MAX_CONCURRENT_AGENTS),
+      recommendedAgents: agentsFor(spare),
     }
   }
 
@@ -178,7 +177,7 @@ export function paceView(snap: PaceSnapshot): PaceView {
     hitBeforeResetMs,
     spare,
     extraRounds: verdict === 'hot' ? 0 : Math.max(0, Math.floor(spare / PCT_PER_ROUND_OF_3)),
-    recommendedAgents: verdict === 'hot' ? 0 : clamp(Math.floor(spare / PCT_PER_AGENT), 0, MAX_CONCURRENT_AGENTS),
+    recommendedAgents: verdict === 'hot' ? 0 : agentsFor(spare),
   }
 }
 
@@ -295,7 +294,7 @@ export function commandText(v: PaceView, fr: FreeResetConfig | null = null): str
   if (v.source !== undefined) {
     row('reading', `${v.source}, ${v.ageMs !== undefined ? `${fmtDuration(v.ageMs)} old` : 'age unknown'}${v.isStale ? ' (stale: other sessions may have used more since)' : ''}`)
   }
-  row('basis', `3 agents ≈ ${PCT_PER_ROUND_OF_3}% of 5H, 1 agent ≈ ${WEEK_PCT_PER_AGENT}% weekly (measured) · max ${MAX_CONCURRENT_AGENTS} at once · ${MARGIN_PCT} pts kept for the main session · hot = 100% lands >${fmtDuration(HOT_LEAD_MS)} before reset`)
+  row('basis', `3 agents ≈ ${PCT_PER_ROUND_OF_3}% of 5H, 1 agent ≈ ${WEEK_PCT_PER_AGENT}% weekly (measured) · ${MARGIN_PCT} pts kept for the main session · hot = 100% lands >${fmtDuration(HOT_LEAD_MS)} before reset`)
   return lines.join('\n')
 }
 

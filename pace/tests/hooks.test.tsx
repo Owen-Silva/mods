@@ -240,7 +240,7 @@ describe('Pace tool', () => {
     // Follows the reading: a later, lighter reading changes the answer.
     w.rateLimits = [fiveHour(20, 150), sevenDay(52)]
     const r2 = await $.tool.call({ tool: 'mcp__pace__Pace' } as never)
-    expect(String(r2.result)).toContain('next round   up to 5 agents now')
+    expect(String(r2.result)).toContain('next round   up to 27 agents now')
   })
 
   test('says why when there is no reading', async ($, on) => {
