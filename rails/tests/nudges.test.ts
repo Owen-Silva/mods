@@ -252,7 +252,7 @@ describe('step', () => {
 
   test('batchText says the steps', () => {
     expect(batchText(3)).toBe(
-      'Your last 3 steps were single read calls (grep/sed/Read). Put the next greps, sed ranges and git reads in ONE Bash call joined with `;`, or several tool calls in one message.',
+      'Your last 3 steps were single read calls. Put the next searches and line ranges in ONE message as several Grep and Read tool calls (not bash grep/sed), and join git reads in one Bash call with `;`.',
     )
   })
 

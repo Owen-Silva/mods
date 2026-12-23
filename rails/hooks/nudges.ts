@@ -41,7 +41,7 @@ export const writeText = (calls: number): string =>
   `${calls} tool calls and nothing written yet: start writing now, and commit or save work in progress after each step so a handoff keeps your work.`
 
 export const batchText = (k: number): string =>
-  `Your last ${k} steps were single read calls (grep/sed/Read). Put the next greps, sed ranges and git reads in ONE Bash call joined with \`;\`, or several tool calls in one message.`
+  `Your last ${k} steps were single read calls. Put the next searches and line ranges in ONE message as several Grep and Read tool calls (not bash grep/sed), and join git reads in one Bash call with \`;\`.`
 
 /** Agent types that never write: no write-early nudge. Lower case. */
 const READ_ONLY_TYPES = new Set(['sonnet-high', 'explore', 'plan', 'web-fetch'])
